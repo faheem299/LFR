@@ -1,0 +1,144 @@
+/*
+ * ============================================================
+ *  LINE FOLLOWING ROBOT — Arduino Nano + TCRT5000 (8x analog) + N20
+ *  WIRING:
+ *    TCRT array OUT1-OUT8 → A0, A1, A2, A3, A4, A5, A6, A7
+ *    L298N ENA(PWM) → D10   IN1 → D3   IN2 → D4
+ *    L298N ENB(PWM) → D11   IN3 → D5   IN4 → D6
+ *    Push Button    → D2  (INPUT_PULLUP, active LOW)
+ *
+ *  BUTTON:  short press (<800ms) = start/stop
+ *           long  press (≥800ms) = calibrate
+ * ============================================================
+ */
+
+#include <EEPROM.h>
+#include <NewPing.h>
+#define DEBUG_SENSORS 1
+uint32_t lastDebugPrint = 0;
+
+// ── Motor pins ───────────────────────────────────────────────
+#define ENA  10
+#define IN1  3
+#define IN2  4
+#define ENB  11
+#define IN3  5
+#define IN4  6
+// ── Ultrasonic ───────────────────────────────────────────────
+#define TRIG_PIN  7
+#define ECHO_PIN  8
+#define OBS_DIST  15   // cm — trigger obstacle avoidance
+
+// ── TCRT sensor array (analog) ─────────────────────────────
+#define NUM_SENSORS 8
+const uint8_t sensorPins[NUM_SENSORS] = {A0, A1, A2, A3, A4, A5, A6, A7};
+int sensorValues[NUM_SENSORS];
+int sensorMin[NUM_SENSORS];
+int sensorMax[NUM_SENSORS];
+NewPing sonar(TRIG_PIN, ECHO_PIN, 50);
+
+// ── Button ───────────────────────────────────────────────────
+#define BTN_PIN   2
+
+// ── PID & speed ──────────────────────────────────────────────
+#define BASE_SPEED  120   // cruise speed (0–255)
+#define MAX_SPEED   200
+#define MIN_SPEED   0
+
+float Kp = 0.08f;
+float Ki = 0.0003f;
+float Kd = 0.6f;
+
+// ── EEPROM layout ────────────────────────────────────────────
+#define EEPROM_CAL_FLAG  0    // 0xAB = calibrated
+#define EEPROM_MIN_BASE  1    // 8 × int16 = 16 bytes
+#define EEPROM_MAX_BASE  17   // 8 × int16 = 16 bytes
+
+// ── Globals ──────────────────────────────────────────────────
+float lastError = 0;
+float integral  = 0;
+
+enum State { IDLE, FOLLOWING, RECOVERING };
+State robotState = IDLE;
+
+// ─────────────────────────────────────────────────────────────
+
+void readSensorsRaw()
+{
+  for (uint8_t i = 0; i < NUM_SENSORS; i++) {
+    sensorValues[i] = analogRead(sensorPins[i]);
+  }
+}
+
+void printSensors()
+{
+  if (millis() - lastDebugPrint < 150) return;
+  lastDebugPrint = millis();
+
+  readSensorsRaw();
+  Serial.print(F("raw: "));
+  for (uint8_t i = 0; i < NUM_SENSORS; i++) {
+    Serial.print(sensorValues[i]);
+    Serial.print('\t');
+  }
+  Serial.println();
+}
+
+void setup()
+{
+  Serial.begin(9600);
+
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+  motorStop();
+
+  pinMode(BTN_PIN, INPUT_PULLUP);
+
+  if (EEPROM.read(EEPROM_CAL_FLAG) == 0xAB) {
+    loadCalibration();
+    Serial.println(F("Calibration loaded."));
+  } else {
+    Serial.println(F("No calibration. Long-press to calibrate."));
+  }
+
+  Serial.println(F("Short press = Start | Long press = Calibrate"));
+}
+
+// ─────────────────────────────────────────────────────────────
+void loop()
+{
+#if DEBUG_SENSORS
+  printSensors();
+#endif
+
+  int btn = readButton();
+
+  if (robotState == IDLE) {
+    if (btn == 2) {
+      runCalibration();
+    } else if (btn == 1) {
+      integral  = 0;
+      lastError = 0;
+      robotState = FOLLOWING;
+      Serial.println(F("Following..."));
+    }
+    return;
+  }
+
+  if (robotState == FOLLOWING) {
+    if (btn > 0) {
+      motorStop();
+      robotState = IDLE;
+      Serial.println(F("Stopped."));
+      return;
+    }
+    unsigned int d = sonar.ping_cm();
+    if (d > 0 && d < OBS_DIST) {
+      motorStop();
+      obstacleAvoid();
+      integral  = 0;
+      lastError = 0;
+    }
+    followLine();
+  }
+}

@@ -1,0 +1,11 @@
+OLED screen.280/-
+printed chassis
+PCB design
+soldered sensors
+ESP32 board 450/-
+1000 rpm motors N20 330/-
+5v buck converter
+TB6612FNG
+battery
+code
+
